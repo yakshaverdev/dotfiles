@@ -27,7 +27,7 @@
           "title": { "type": "string", "description": "One line: the defect." },
           "evidence": { "type": "string", "description": "file:line, or a spec section name." },
           "scenario": { "type": "string", "description": "A concrete input or state, and the wrong result it causes." },
-          "fix": { "type": "string", "description": "The smallest change that removes the defect." }
+          "fix": { "type": "string", "description": "The smallest change that removes the defect, stated completely: each file:line or spec section to change and the exact change, the order or locking it depends on, the test that proves it, and the findings it interacts with." }
         }
       }
     }

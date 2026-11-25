@@ -1,6 +1,6 @@
 ---
 brief: code-review
-version: 1
+version: 2
 ---
 # Review a code change for correctness and cost
 
@@ -17,6 +17,13 @@ Check these four things, in this order:
 
 Use the severity scale below. A P1 needs a reachable path: name the input, timing or failure that reaches it.
 
-For each finding, give the evidence (`file:line`), a concrete scenario (an input or a state, and the wrong result), and the smallest fix. Report each defect once, under the dimension that fits it best. Report only findings that you can support with evidence. An empty list is a valid result.
+For each finding, give the evidence (`file:line`), a concrete scenario (an input or a state, and the wrong result), and a fix detailed enough that the author can apply it in one pass, without asking you again:
+
+- each `file:line` to change, and the change itself: the condition, call, value or ordering, written as code or as a precise description;
+- the order, locking or ownership rule that the fix depends on, when it has one;
+- the test that proves the fix: its seam, its setup, and what it asserts, and whether an existing test must change;
+- any other finding in this list that the fix interacts with, and the order to apply them in.
+
+Prefer the smallest fix, but state it completely. Report each defect once, under the dimension that fits it best. Report only findings that you can support with evidence. An empty list is a valid result.
 
 The summary is two or three sentences: your verdict, and the biggest risk.
