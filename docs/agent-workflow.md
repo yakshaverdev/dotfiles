@@ -21,7 +21,7 @@ This page explains how coding agents run on these machines. It covers terminal C
 
 | Topic | How it works |
 |---|---|
-| Launch path | In zsh, `~/.zshenv` puts `<repo>/bin/shims` first on PATH. `bin/shims/claude` execs `~/.local/bin/claude-ctx`. That file is a link to `bin/claude-ctx`. |
+| Launch path | In zsh, `~/.zshenv` puts `<repo>/bin/shims` first on PATH. `bin/shims/claude` execs `~/.local/bin/claude-ctx`. That file is a link to `bin/claude-ctx`. `claude-ctx` resolves its own path, then drops from PATH the `DOTS_SHIM_DIR` directory and every entry whose `claude` is its own `bin/shims/claude`. T3 Code copies PATH from the login shell but not `DOTS_SHIM_DIR`, so this keeps the real claude reachable there. |
 | Accounts | `claude-ctx` fails over between the `team` account (primary) and the `ultra` account (fallback). It picks the first account that has a token and is not limited. If both are limited, it picks the one that resets first. |
 | Tokens | `CLAUDE_TOKEN_TEAM` and `CLAUDE_TOKEN_ULTRA` come from the environment first, then `~/.config/dot/claude-tokens.env`. `dots secret sync` puts the tokens in that file and not in `secrets.zsh` or `secrets.env`. |
 | Caller auth | If `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_BASE_URL` is set, the caller manages auth. `claude-ctx` does not fail over, and it removes any subscription token and account from the environment. It also keeps `ANTHROPIC_API_KEY` in this case. Otherwise it unsets that key, so the signed-in subscription takes precedence. |

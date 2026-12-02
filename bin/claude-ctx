@@ -469,18 +469,44 @@ chmod 700 "$state_dir" 2>/dev/null || true
 rotate_log
 
 # Drop our own shim from PATH so `claude` resolves to the real binary.
-if [ -n "${DOTS_SHIM_DIR:-}" ]; then
-  new_path=""
-  IFS=: read -r -a _path_entries <<< "${PATH:-}"
-  for _entry in "${_path_entries[@]}"; do
-    [ -n "$_entry" ] || continue
-    [ "$_entry" = "$DOTS_SHIM_DIR" ] && continue
-    new_path="${new_path:+$new_path:}$_entry"
-  done
-  PATH="$new_path"
-  export PATH
-  unset _path_entries _entry new_path
-fi
+# T3 Code copies PATH from the login shell but not DOTS_SHIM_DIR, so also
+# find the shim from this file's path, following any symlinks.
+_own_ctx="${BASH_SOURCE[0]:-$0}"
+case "$_own_ctx" in
+  */*) ;;
+  *) _own_ctx="./$_own_ctx" ;;
+esac
+_links=0
+while [ -L "$_own_ctx" ] && [ "$_links" -lt 16 ]; do
+  _target=$(readlink "$_own_ctx" 2>/dev/null) || break
+  case "$_target" in
+    /*) ;;
+    *) _target="${_own_ctx%/*}/$_target" ;;
+  esac
+  _own_ctx="$_target"
+  _links=$((_links + 1))
+done
+_own_shim="${_own_ctx%/*}/shims/claude"
+[ -e "$_own_shim" ] || _own_shim=""
+new_path=""
+_remaining="${PATH:-}"
+while [ -n "$_remaining" ]; do
+  case "$_remaining" in
+    *:*) _entry="${_remaining%%:*}"; _remaining="${_remaining#*:}" ;;
+    *) _entry="$_remaining"; _remaining="" ;;
+  esac
+  [ -n "$_entry" ] || continue
+  if [ -n "${DOTS_SHIM_DIR:-}" ] && [ "$_entry" = "$DOTS_SHIM_DIR" ]; then
+    continue
+  fi
+  if [ -n "$_own_shim" ] && [ "$_entry/claude" -ef "$_own_shim" ]; then
+    continue
+  fi
+  new_path="${new_path:+$new_path:}$_entry"
+done
+PATH="$new_path"
+export PATH
+unset _own_ctx _target _links _own_shim _remaining _entry new_path
 claude_bin=$(command -v claude 2>/dev/null) || claude_bin=""
 # Non-login shells on macOS lack Homebrew on PATH; try the usual installs.
 if [ -z "$claude_bin" ]; then

@@ -88,6 +88,19 @@ write_secrets() {
   chmod 600 "$SECRETS"
 }
 
+drop_empty() { # colon list -> the non-empty entries, in order
+  local out="" rest="$1" part
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *:*) part="${rest%%:*}"; rest="${rest#*:}" ;;
+      *) part="$rest"; rest="" ;;
+    esac
+    [ -n "$part" ] || continue
+    out="${out:+$out:}$part"
+  done
+  printf '%s' "$out"
+}
+
 now=$(date +%s)
 
 # 1. No tokens: no account, no token, plain login.
@@ -463,7 +476,111 @@ mkdir -p "$NPXB/node_modules/.bin"
 eq "other npx tool runs claude" "CLAUDE_ACCOUNT=team TOKEN=tok-team LEAK=" \
   "$(PATH="$NPXB/node_modules/.bin:$PATH" run_ctx)"
 
-# 20. A client context sets ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY. The
+# 20. The symlink that dots install makes works without DOTS_SHIM_DIR. T3
+# Code copies PATH from the login shell but not DOTS_SHIM_DIR.
+reset
+write_secrets
+TREPO="$TMPROOT/repo"
+mkdir -p "$TREPO/bin/shims" "$HOME/.local/bin" "$TMPROOT/realbin"
+cp "$ROOT/bin/claude-ctx" "$TREPO/bin/claude-ctx"
+cp "$ROOT/bin/shims/claude" "$TREPO/bin/shims/claude"
+chmod +x "$TREPO/bin/claude-ctx" "$TREPO/bin/shims/claude"
+ln -s ../../../repo/bin/claude-ctx "$HOME/.local/bin/claude-ctx"
+[ "$HOME/.local/bin/claude-ctx" -ef "$TREPO/bin/claude-ctx" ] ||
+  fail "the claude-ctx symlink does not resolve to the test repo"
+cat > "$TMPROOT/realbin/claude" <<'REAL'
+#!/usr/bin/env bash
+printf 'CLAUDE_ACCOUNT=%s TOKEN=%s LEAK=%s\n' \
+  "${CLAUDE_ACCOUNT:-}" "${CLAUDE_CODE_OAUTH_TOKEN:-}" "${CLAUDE_TOKEN_ULTRA:-}"
+if [ -n "${FAKE_CLAUDE_PATH_FILE:-}" ]; then
+  printf '%s' "${PATH:-}" > "$FAKE_CLAUDE_PATH_FILE"
+else
+  printf 'PATH=%s\n' "${PATH:-}"
+fi
+exit "${FAKE_CLAUDE_STATUS:-0}"
+REAL
+chmod +x "$TMPROOT/realbin/claude"
+shim_path="$TREPO/bin/shims:$TMPROOT/realbin:$PATH"
+account="CLAUDE_ACCOUNT=team TOKEN=tok-team LEAK="
+
+out=$(env -u DOTS_SHIM_DIR -u CLAUDE_CTX_BIN PATH="$shim_path" \
+  "$HOME/.local/bin/claude-ctx" </dev/null)
+status=$?
+eq "symlink without DOTS_SHIM_DIR status" "0" "$status"
+eq "symlink without DOTS_SHIM_DIR" "$account" "$(printf '%s\n' "$out" | sed -n 1p)"
+
+# 21. claude-ctx exits with the status of the real claude.
+FAKE_CLAUDE_STATUS=23 env -u DOTS_SHIM_DIR -u CLAUDE_CTX_BIN PATH="$shim_path" \
+  "$HOME/.local/bin/claude-ctx" </dev/null >/dev/null
+eq "real claude exit status" "23" "$?"
+
+# 22. The real path, bash and (on macOS) bash 3.2 as the caller work the same way.
+out=$(env -u DOTS_SHIM_DIR -u CLAUDE_CTX_BIN PATH="$shim_path" \
+  "$TREPO/bin/claude-ctx" </dev/null)
+eq "real path" "$account" "$(printf '%s\n' "$out" | sed -n 1p)"
+out=$(env -u DOTS_SHIM_DIR -u CLAUDE_CTX_BIN PATH="$shim_path" \
+  bash "$HOME/.local/bin/claude-ctx" </dev/null)
+eq "bash caller" "$account" "$(printf '%s\n' "$out" | sed -n 1p)"
+if [ "$(uname -s)" = "Darwin" ]; then
+  out=$(env -u DOTS_SHIM_DIR -u CLAUDE_CTX_BIN PATH="$shim_path" \
+    /bin/bash "$HOME/.local/bin/claude-ctx" </dev/null)
+  eq "bash 3.2 caller" "$account" "$(printf '%s\n' "$out" | sed -n 1p)"
+fi
+
+# 23. The shim execs claude-ctx, which still finds the real claude.
+out=$(env -u DOTS_SHIM_DIR -u CLAUDE_CTX_BIN PATH="$shim_path" \
+  "$TREPO/bin/shims/claude" </dev/null)
+eq "shim routes to claude-ctx" "$account" "$(printf '%s\n' "$out" | sed -n 1p)"
+
+# 24. claude-ctx drops every entry whose claude is its own shim, and keeps
+# every other non-empty entry in its original order.
+mkdir -p "$TMPROOT/keep1" "$TMPROOT/keep2"
+ln -s "$TREPO/bin/shims" "$TMPROOT/shimalias"
+path_file="$TMPROOT/full-path"
+FAKE_CLAUDE_PATH_FILE="$path_file" env -u DOTS_SHIM_DIR -u CLAUDE_CTX_BIN \
+  PATH="$TREPO/bin/shims:$TMPROOT/keep1:$TMPROOT/shimalias:$TMPROOT/realbin:$TREPO/bin/shims:$TMPROOT/keep2:$PATH" \
+  "$HOME/.local/bin/claude-ctx" </dev/null >/dev/null
+eq "PATH keeps every other entry in order" \
+  "$TMPROOT/keep1:$TMPROOT/realbin:$TMPROOT/keep2:$(drop_empty "$PATH")" \
+  "$(cat "$path_file" 2>/dev/null)"
+
+# 25. A chain of relative symlinks resolves to the repo.
+ln -s claude-ctx "$HOME/.local/bin/claude-ctx-chain"
+out=$(env -u DOTS_SHIM_DIR -u CLAUDE_CTX_BIN PATH="$shim_path" \
+  "$HOME/.local/bin/claude-ctx-chain" </dev/null)
+eq "relative symlink chain" "$account" "$(printf '%s\n' "$out" | sed -n 1p)"
+if [ "$(uname -s)" = "Darwin" ]; then
+  out=$(env -u DOTS_SHIM_DIR -u CLAUDE_CTX_BIN PATH="$shim_path" \
+    /bin/bash "$HOME/.local/bin/claude-ctx-chain" </dev/null)
+  eq "relative symlink chain with bash 3.2" "$account" \
+    "$(printf '%s\n' "$out" | sed -n 1p)"
+fi
+
+# 26. With no slash in the path, claude-ctx finds itself in the current folder.
+out=$(cd "$TREPO/bin" && env -u DOTS_SHIM_DIR -u CLAUDE_CTX_BIN PATH="$shim_path" \
+  bash claude-ctx </dev/null)
+eq "run from its own folder" "$account" "$(printf '%s\n' "$out" | sed -n 1p)"
+if [ "$(uname -s)" = "Darwin" ]; then
+  out=$(cd "$TREPO/bin" && env -u DOTS_SHIM_DIR -u CLAUDE_CTX_BIN PATH="$shim_path" \
+    /bin/bash claude-ctx </dev/null)
+  eq "run from its own folder with bash 3.2" "$account" \
+    "$(printf '%s\n' "$out" | sed -n 1p)"
+fi
+
+# 27. A newline in a PATH entry must not cut off the entries after it.
+nl_dir="$TMPROOT/new"$'\n'"line"
+mkdir -p "$nl_dir"
+nl_file="$TMPROOT/newline-path"
+FAKE_CLAUDE_PATH_FILE="$nl_file" env -u DOTS_SHIM_DIR -u CLAUDE_CTX_BIN \
+  PATH="$nl_dir:$TMPROOT/realbin:$PATH" \
+  "$HOME/.local/bin/claude-ctx" </dev/null >"$TMPROOT/newline-out"
+case "$(cat "$nl_file" 2>/dev/null)" in
+  *"$TMPROOT/realbin"*) ;;
+  *) fail "newline in PATH dropped the entries after it" ;;
+esac
+eq "newline in PATH keeps the account" "$account" "$(sed -n 1p "$TMPROOT/newline-out")"
+
+# 28. A client context sets ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY. The
 # caller-auth decision must come after the context, so claude keeps that key
 # and gets no subscription token.
 reset
