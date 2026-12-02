@@ -1,6 +1,6 @@
 {
   "respectGitignore": true,
-  "model": "opus[1m]",
+  "model": "fable",
   "hooks": {
     "SessionStart": [
       {
@@ -123,6 +123,9 @@
     },
     "claude-fable-5-1": {
       "effortLevel": "medium"
+    },
+    "claude-fable-5-2": {
+      "effortLevel": "high"
     }
   },
   "autoCompactWindow": 400000,
