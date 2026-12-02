@@ -566,6 +566,27 @@ printf 'the deploy step\n' > "$TMPROOT/scrub-deploy-word.md"
 out="$(ok "scrub deploy stem" "$DRAFT" scrub "$TMPROOT/scrub-deploy-word.md")"
 contains "scrub: ok" "$out" "a common evidence stem does not fail the scrub"
 
+# Evidence is prose too. The last part of "resources/cost" is an ordinary word
+# and not a term. The full token and a name such as call_sim are still terms.
+jq -n -c --arg ch "$AID" \
+  '{v:1,type:"finding",change:$ch,host:"testhost",at:"2026-11-27T12:56:00Z",
+    kind:"code",round:9,id:"c9-2",severity:"P3",dimension:"resources",
+    title:"prose evidence",
+    evidence:"The resources/cost check and cost/verification. See scripts/call_sim and cmdrunner/sweep.py.",
+    scenario:"s",fix:"f"}' >> "$FIRST_DRAFT_STATE/ledger.jsonl"
+printf 'the cost of verification. More cost.\n' > "$TMPROOT/scrub-prose-word.md"
+out="$(ok "scrub prose words" "$DRAFT" scrub "$TMPROOT/scrub-prose-word.md")"
+contains "scrub: ok" "$out" "the last part of a prose pair is not a term"
+printf 'the resources/cost check\n' > "$TMPROOT/scrub-prose-token.md"
+out="$(fails "scrub prose token" "$DRAFT" scrub "$TMPROOT/scrub-prose-token.md")"
+contains 'names "resources/cost"' "$out" "scrub names the full token of a prose pair"
+printf 'run call_sim first\n' > "$TMPROOT/scrub-name.md"
+out="$(fails "scrub evidence name" "$DRAFT" scrub "$TMPROOT/scrub-name.md")"
+contains 'names "call_sim"' "$out" "scrub names a last part that is not a plain word"
+printf 'sweep.py is here\n' > "$TMPROOT/scrub-sentence-end.md"
+out="$(fails "scrub sentence end" "$DRAFT" scrub "$TMPROOT/scrub-sentence-end.md")"
+contains 'names "sweep.py"' "$out" "a full stop after a path is not part of the term"
+
 printf 'client acme project\n' > "$TMPROOT/scrub-context.md"
 out="$(fails "scrub context" "$DRAFT" scrub "$TMPROOT/scrub-context.md")"
 contains 'names "acme"' "$out" "scrub names a context"

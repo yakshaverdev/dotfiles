@@ -1087,11 +1087,15 @@ EOF
            end)
     ' >> "$raw"
 
+    # A token gives two terms: the full token and its last part. Evidence is
+    # prose too: "resources/cost" is not a path, and its last part is an
+    # ordinary word. So a last part of letters only is not a term; the full
+    # token still is. A full stop that ends a sentence is not part of a token.
     ledger_json | jq -r '
       .[] | select(.type=="finding") | (.evidence // "") as $e
       | ( $e | scan("[A-Za-z0-9_.-]*/[A-Za-z0-9_./-]+|[A-Za-z0-9_-]+\\.[A-Za-z][A-Za-z0-9]{0,5}") )
-      | sub(":.*$"; "") as $tok
-      | $tok, ($tok | sub(".*/"; ""))
+      | (sub(":.*$"; "") | sub("\\.+$"; "")) as $tok
+      | $tok, ($tok | sub(".*/"; "") | select(test("^[A-Za-z]+$") | not))
     ' >> "$raw"
   fi
 
