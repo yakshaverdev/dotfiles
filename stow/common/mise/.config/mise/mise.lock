@@ -114,11 +114,6 @@ checksum = "sha256:ec3bf712c660dcaa5578b996741f5cca36b30c021c1e4b49352b11137a95a
 url = "https://github.com/bootandy/dust/releases/download/v1.2.7/dust-v1.2.7-x86_64-unknown-linux-gnu.tar.gz"
 url_api = "https://api.github.com/repos/bootandy/dust/releases/assets/699456259"
 
-[tools.dust."platforms.macos-arm64"]
-checksum = "sha256:5eef77d18dfd2d1d56d1b3c415bc2d41b5b793bc63b5c7f706005d058a48a363"
-url = "https://github.com/bootandy/dust/releases/download/v1.2.7/dust-v1.2.7-x86_64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/bootandy/dust/releases/assets/699455855"
-
 [[tools.elixir]]
 version = "1.19.5-otp-28"
 backend = "core:elixir"
@@ -340,17 +335,17 @@ backend = "npm:sfw"
 specifiers = ["latest"]
 
 [[tools.opencode]]
-version = "2.3.2"
+version = "2.4.2"
 backend = "aqua:anomalyco/opencode"
 specifiers = ["latest"]
 
 [tools.opencode."platforms.linux-x64"]
-checksum = "sha256:563b5d663637226b6e3bb4bb6803281bc39b0d2cd88db06d674b6420aab009b0"
-url = "https://opencode.ai/files/bin/2.3.2/opencode-linux-x64.tar.gz"
+checksum = "sha256:452912288f934d1771bd5bd0d8611ba3a6adc3db3ac3333c37facf373770ba66"
+url = "https://opencode.ai/files/bin/2.4.2/opencode-linux-x64.tar.gz"
 
 [tools.opencode."platforms.macos-arm64"]
-checksum = "sha256:31ab5a06a29edc7e49b895f35c2b64ebfe7c7f0437b0f2581b006efcd79fee1a"
-url = "https://opencode.ai/files/bin/2.3.2/opencode-darwin-arm64.zip"
+checksum = "blake3:aeb26542994bf2a97e5b26f3fa160c7c6a98c27a08fd1ad94b84c1420df6ea4a"
+url = "https://opencode.ai/files/bin/2.4.2/opencode-darwin-arm64.zip"
 
 [[tools."pipx:git-filter-repo"]]
 version = "2.47.0"
