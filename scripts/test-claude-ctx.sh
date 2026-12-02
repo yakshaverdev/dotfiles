@@ -75,6 +75,7 @@ wait_gone() { # pid seconds
 reset() {
   unset CLAUDE_ACCOUNT CLAUDE_CODE_OAUTH_TOKEN CLAUDE_TOKEN_ULTRA CLAUDE_TOKEN_TEAM
   unset CLAUDE_CTX_PID CLAUDE_CTX_WRAPPER_PID CLAUDE_CTX_FORCE_WRAP CLAUDE_CTX_BIN
+  unset CLAUDE_CTX_ACCOUNTS
   unset DOTS_SHIM_DIR
   # This test may itself run inside T3 Code; never inherit its thread id.
   unset T3CODE_THREAD_ID
@@ -159,6 +160,64 @@ eq "__limit none at 100% -> earliest" "$((now + 300))" "$(cat "$STATE/team.limit
 printf '{"five_hour":{"used_percentage":20,"resets_at":%s},"seven_day":{"used_percentage":100,"resets_at":%s}}\n' "$((now + 300))" "$((now + 86400))" > "$STATE/team.rate.json"
 run_ctx __limit </dev/null >/dev/null
 eq "__limit 7d at 100%" "$((now + 86400))" "$(cat "$STATE/team.limited")"
+unset CLAUDE_ACCOUNT
+
+# 8c. __stop: at a usage limit Claude Code can end the turn normally, with a
+# note in the transcript and no StopFailure. The last usage-limit note decides.
+TRANSCRIPT="$TMPROOT/transcript.jsonl"
+export TRANSCRIPT
+note() { # kind uuid -> one transcript record with a usage-limit note
+  printf '{"type":"user","isMeta":true,"usageLimitNote":"%s","uuid":"%s","message":{"role":"user","content":"[note]"}}\n' "$1" "$2"
+}
+run_stop() {
+  printf '{"hook_event_name":"Stop","session_id":"abc","transcript_path":"%s"}\n' "$TRANSCRIPT" |
+    run_ctx __stop
+}
+reset
+export CLAUDE_ACCOUNT=team
+# The words of the note in a prompt, a tool result or an assistant record are not a note.
+{
+  printf '{"type":"user","uuid":"u1","message":{"role":"user","content":"[Usage limit reached; this is a prompt]"}}\n'
+  printf '{"type":"user","uuid":"u2","message":{"role":"user","content":[{"type":"tool_result","content":"\\"usageLimitNote\\":\\"wrap_up\\" [Usage limit reached"}]}}\n'
+  printf '{"type":"assistant","uuid":"u3","usageLimitNote":"wrap_up","message":{"role":"assistant","content":[]}}\n'
+} > "$TRANSCRIPT"
+run_stop
+[ ! -e "$STATE/team.limited" ] || fail "__stop found a note where there is none"
+# A wrap-up note marks the account. Outside T3 Code and the wrapper, nothing is killed.
+note wrap_up n1 >> "$TRANSCRIPT"
+run_stop
+[ -r "$STATE/team.limited" ] || fail "__stop wrote no team.limited"
+grep -q 'usage-limit note kind=wrap_up' "$LOG" || fail "log has no usage-limit note line"
+grep -q 'no kill: not t3/terminal' "$LOG" || fail "__stop log has no no-kill reason"
+# The same note decides one time only.
+rm -f "$STATE/team.limited"
+run_stop
+[ ! -e "$STATE/team.limited" ] || fail "__stop handled the same note two times"
+# A release note after a wrap-up note cancels it.
+note wrap_up n2 >> "$TRANSCRIPT"
+note release n3 >> "$TRANSCRIPT"
+run_stop
+[ ! -e "$STATE/team.limited" ] || fail "__stop ignored the release note"
+# A near-limit note is a limit too.
+note near_limit n4 >> "$TRANSCRIPT"
+run_stop
+[ -r "$STATE/team.limited" ] || fail "__stop ignored the near_limit note"
+# Without the field, the text of the wrap-up note is enough.
+rm -f "$STATE/team.limited"
+printf '{"type":"user","isMeta":true,"uuid":"n5","message":{"role":"user","content":"[Usage limit reached; a short grace allowance remains]"}}\n' >> "$TRANSCRIPT"
+run_stop
+[ -r "$STATE/team.limited" ] || fail "__stop ignored the text of the wrap-up note"
+
+# 8d. __stop does not end claude when no other account can take over.
+rm -f "$LOG"
+printf '%s\n' "$((now + 3600))" > "$STATE/ultra.limited"
+note wrap_up n6 >> "$TRANSCRIPT"
+run_stop
+grep -q 'no kill: no other account is available' "$LOG" || fail "__stop did not check the other account"
+rm -f "$LOG" "$STATE/ultra.limited"
+note wrap_up n7 >> "$TRANSCRIPT"
+CLAUDE_CTX_ACCOUNTS=team run_stop
+grep -q 'no kill: no other account is available' "$LOG" || fail "__stop counted an account that has no token"
 unset CLAUDE_ACCOUNT
 
 # 9. __statusline stores rate_limits and prints one line.
@@ -252,10 +311,59 @@ PROC
   eq "wrapper exit status" "0" "$status"
   eq "wrapper relaunch account" "ultra" "$(cat "$ACCOUNT_OUT" 2>/dev/null)"
   eq "wrapper relaunch args" \
-    "$(printf '%s\n' --model x --resume abc continue)" \
-    "$(cat "$ARGS_OUT" 2>/dev/null)"
+    "$(printf '%s\n' --model x --resume abc)" \
+    "$(sed -n 1,4p "$ARGS_OUT" 2>/dev/null)"
+  grep -q 'different subscription account' "$ARGS_OUT" ||
+    fail "relaunch on ultra has no resume prompt"
   eq "wrapper relaunch count" "2" "$(cat "$COUNTER" 2>/dev/null)"
   grep -q 'relaunch #1 --resume abc on ultra' "$LOG" || fail "log has no relaunch line"
+
+  # 13b. A wrap-up note at a normal turn end relaunches in the same way. The
+  # resumed session still has the note, and it must not relaunch again.
+  reset
+  write_secrets
+  rm -f "$COUNTER" "$ACCOUNT_OUT" "$ARGS_OUT"
+  note wrap_up w1 > "$TRANSCRIPT"
+  PROCDIR="$TMPROOT/proc-stop"
+  mkdir -p "$PROCDIR"
+  cat > "$PROCDIR/claude" <<'PROC'
+#!/usr/bin/env bash
+n=0
+[ -f "$COUNTER" ] && n=$(cat "$COUNTER")
+n=$((n + 1))
+printf '%s' "$n" > "$COUNTER"
+printf '{"session_id":"abc","transcript_path":"%s"}\n' "$TRANSCRIPT" | "$CTX" __stop
+if [ "$n" -eq 1 ]; then
+  exec sleep 30
+fi
+printf '%s\n' "${CLAUDE_ACCOUNT:-}" > "$ACCOUNT_OUT"
+printf '%s\n' "$@" > "$ARGS_OUT"
+exit 0
+PROC
+  chmod +x "$PROCDIR/claude"
+  PATH="$PROCDIR:$PATH" CLAUDE_CTX_FORCE_WRAP=1 timeout 20 \
+    bash "$CTX" --model x </dev/null >/dev/null 2>&1
+  eq "__stop relaunch account" "ultra" "$(cat "$ACCOUNT_OUT" 2>/dev/null)"
+  eq "__stop relaunch args" \
+    "$(printf '%s\n' --model x --resume abc)" \
+    "$(sed -n 1,4p "$ARGS_OUT" 2>/dev/null)"
+  grep -q 'different subscription account' "$ARGS_OUT" ||
+    fail "__stop relaunch has no resume prompt"
+  eq "__stop relaunch count" "2" "$(cat "$COUNTER" 2>/dev/null)"
+  [ -r "$STATE/team.limited" ] || fail "__stop relaunch wrote no team.limited"
+  [ ! -e "$STATE/ultra.limited" ] || fail "__stop marked the new account for the old note"
+
+  # 13c. With one account only, a rate limit relaunches on the same account,
+  # and the prompt does not say that the limit is gone.
+  reset
+  printf 'CLAUDE_TOKEN_TEAM=tok-team\n' > "$SECRETS"
+  rm -f "$COUNTER" "$ACCOUNT_OUT" "$ARGS_OUT"
+  PATH="$TMPROOT/proc-wrap:$PATH" CLAUDE_CTX_FORCE_WRAP=1 timeout 20 \
+    bash "$CTX" </dev/null >/dev/null 2>&1
+  eq "same-account relaunch account" "team" "$(cat "$ACCOUNT_OUT" 2>/dev/null)"
+  eq "same-account relaunch args" \
+    "$(printf '%s\n' --resume abc continue)" \
+    "$(cat "$ARGS_OUT" 2>/dev/null)"
   unset COUNTER ACCOUNT_OUT ARGS_OUT
 
   # 14. A caller token never wraps or relaunches.

@@ -1,68 +1,6 @@
 {
   "respectGitignore": true,
-  "skipDangerousModePermissionPrompt": true,
-  "autoUpdatesChannel": "stable",
-  "theme": "dark-ansi",
-  "enabledPlugins": {
-    "clangd-lsp@claude-plugins-official": true,
-    "cloudflare@cloudflare": true,
-    "codex@openai-codex": true,
-    "plannotator@plannotator": true,
-    "pstack@pstack-claude": true,
-    "pyright-lsp@claude-plugins-official": true,
-    "rust-analyzer-lsp@claude-plugins-official": true,
-    "typesafe@typesafe-ai": true
-  },
-  "extraKnownMarketplaces": {
-    "openai-codex": {
-      "source": {
-        "source": "github",
-        "repo": "openai/codex-plugin-cc"
-      }
-    },
-    "plannotator": {
-      "source": {
-        "source": "github",
-        "repo": "backnotprop/plannotator"
-      }
-    },
-    "typesafe-ai": {
-      "source": {
-        "source": "github",
-        "repo": "typesafe-ai/skills"
-      }
-    },
-    "pstack-claude": {
-      "source": {
-        "source": "github",
-        "repo": "michael-denyer/pstack-claude"
-      }
-    },
-    "cloudflare": {
-      "source": {
-        "source": "github",
-        "repo": "cloudflare/skills"
-      }
-    }
-  },
-  "agentPushNotifEnabled": true,
-  "autoContinueAtUsageLimit": false,
-  "autoCompactWindow": 400000,
-  "effortLevel": "medium",
   "model": "opus[1m]",
-  "modelSettings": {
-    "claude-opus-5-5": {
-      "effortLevel": "medium"
-    },
-    "claude-fable-5-1": {
-      "effortLevel": "medium"
-    }
-  },
-  "tui": "fullscreen",
-  "statusLine": {
-    "type": "command",
-    "command": "~/.local/bin/claude-ctx __statusline"
-  },
   "hooks": {
     "SessionStart": [
       {
@@ -108,6 +46,15 @@
             "statusMessage": "Design deep pass"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/claude-ctx __stop",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "StopFailure": [
@@ -122,5 +69,67 @@
         ]
       }
     ]
-  }
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "~/.local/bin/claude-ctx __statusline"
+  },
+  "enabledPlugins": {
+    "clangd-lsp@claude-plugins-official": true,
+    "cloudflare@cloudflare": true,
+    "codex@openai-codex": true,
+    "plannotator@plannotator": true,
+    "pstack@pstack-claude": true,
+    "pyright-lsp@claude-plugins-official": true,
+    "rust-analyzer-lsp@claude-plugins-official": true,
+    "typesafe@typesafe-ai": true
+  },
+  "extraKnownMarketplaces": {
+    "openai-codex": {
+      "source": {
+        "source": "github",
+        "repo": "openai/codex-plugin-cc"
+      }
+    },
+    "plannotator": {
+      "source": {
+        "source": "github",
+        "repo": "backnotprop/plannotator"
+      }
+    },
+    "typesafe-ai": {
+      "source": {
+        "source": "github",
+        "repo": "typesafe-ai/skills"
+      }
+    },
+    "pstack-claude": {
+      "source": {
+        "source": "github",
+        "repo": "michael-denyer/pstack-claude"
+      }
+    },
+    "cloudflare": {
+      "source": {
+        "source": "github",
+        "repo": "cloudflare/skills"
+      }
+    }
+  },
+  "effortLevel": "medium",
+  "modelSettings": {
+    "claude-opus-5-5": {
+      "effortLevel": "medium"
+    },
+    "claude-fable-5-1": {
+      "effortLevel": "medium"
+    }
+  },
+  "autoCompactWindow": 400000,
+  "autoUpdatesChannel": "stable",
+  "tui": "fullscreen",
+  "skipDangerousModePermissionPrompt": true,
+  "theme": "dark-ansi",
+  "autoContinueAtUsageLimit": false,
+  "agentPushNotifEnabled": true
 }

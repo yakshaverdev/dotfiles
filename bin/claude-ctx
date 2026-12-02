@@ -55,70 +55,192 @@ pid_is_ancestor() { # pid -> 0 when it is this process or an ancestor of it
   return 1
 }
 
-# These two subcommands are Claude Code callbacks, not Claude launches.
+# Sets limit_end and limit_source from the limited file and the rate file.
+limited_until() { # account name
+  local name="$1" file value from=""
+  limit_end=0
+  limit_source=""
+  file="$state_dir/$name.limited"
+  if [ -r "$file" ]; then
+    value=$(cat "$file" 2>/dev/null) || value=""
+    case "$value" in
+      ''|*[!0-9]*) ;;
+      *)
+        limit_end="$value"
+        from="limited-file"
+        ;;
+    esac
+  fi
+  file="$state_dir/$name.rate.json"
+  if [ -r "$file" ] && command -v jq >/dev/null 2>&1; then
+    value=$(jq -r '
+      [.five_hour, .seven_day]
+      | map(select(type == "object"))
+      | map(select((.used_percentage // 0) >= 100))
+      | map(.resets_at | select(type == "number"))
+      | max // 0
+    ' "$file" 2>/dev/null) || value=""
+    case "$value" in
+      ''|*[!0-9]*) ;;
+      *)
+        if [ "$value" -gt "$limit_end" ] 2>/dev/null; then
+          limit_end="$value"
+          from="rate.json"
+        fi
+        ;;
+    esac
+  fi
+  limit_source="$from"
+}
+
+# Record the current account as limited until its usage window resets.
+mark_limited() {
+  local now end=0 limit_src="default 30m" rate_file
+  mkdir -p "$state_dir" 2>/dev/null || true
+  chmod 700 "$state_dir" 2>/dev/null || true
+  rotate_log
+  now=$(date +%s)
+  rate_file="$state_dir/$CLAUDE_ACCOUNT.rate.json"
+  if [ -r "$rate_file" ] && command -v jq >/dev/null 2>&1; then
+    end=$(jq -r --argjson now "$now" '
+      # The window at 100% sets the reset; if none is, the earliest reset.
+      [.five_hour, .seven_day]
+      | map(select(type == "object" and (.resets_at | type) == "number" and .resets_at > $now))
+      | (map(select((.used_percentage // 0) >= 100)) | map(.resets_at) | max) // (map(.resets_at) | min) // 0
+    ' "$rate_file" 2>/dev/null)
+    case "$end" in
+      ''|*[!0-9]*) end=0 ;;
+    esac
+    [ "$end" -gt "$now" ] && limit_src="rate.json"
+  fi
+  if [ "$end" -le "$now" ]; then
+    end=$((now + 1800))
+    limit_src="default 30m"
+  fi
+  printf '%s\n' "$end" > "$state_dir/$CLAUDE_ACCOUNT.limited" 2>/dev/null || true
+  log_line "limit account=$CLAUDE_ACCOUNT until=$(utc_time "$end") source=$limit_src"
+}
+
+# End the claude process that reached the limit. Under the terminal wrapper,
+# leave the session id first, so the wrapper resumes it on the next account.
+end_claude() { # hook payload
+  local payload="$1" t3=0 wrap=0 pid session=""
+  [ -n "${T3CODE_THREAD_ID:-}" ] && t3=1
+  [ -n "${CLAUDE_CTX_WRAPPER_PID:-}" ] && wrap=1
+  if [ "$t3" = 0 ] && [ "$wrap" = 0 ]; then
+    log_line "no kill: not t3/terminal"
+    return 0
+  fi
+  pid="${CLAUDE_CTX_PID:-}"
+  if [ -z "$pid" ] || ! pid_is_ancestor "$pid"; then
+    log_line "no kill: CLAUDE_CTX_PID not an ancestor"
+    return 0
+  fi
+  if [ "$wrap" = 1 ]; then
+    if [ -n "$payload" ] && command -v jq >/dev/null 2>&1; then
+      session=$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null) || session=""
+    fi
+    if [ -z "$session" ]; then
+      log_line "no kill: no session_id"
+      return 0
+    fi
+    if printf '%s\n' "$session" > "$state_dir/relaunch.$CLAUDE_CTX_WRAPPER_PID" 2>/dev/null; then
+      log_line "relaunch session=$session"
+    else
+      log_line "no kill: relaunch file write failed"
+      return 0
+    fi
+  fi
+  log_line "kill pid=$pid"
+  ( sleep 1; kill -TERM "$pid" ) >/dev/null 2>&1 &
+  disown 2>/dev/null || true
+  return 0
+}
+
+# Claude Code marks the notes it adds to a turn at a usage limit with
+# usageLimitNote: wrap_up (limit reached, a short grace allowance remains),
+# near_limit, and release (earlier notes no longer apply). As in Claude Code,
+# the last note decides. Prints "<kind> <id>" when that note is a limit.
+# The text of the wrap-up note is a second signal, in case the field changes.
+limit_note() { # transcript path
+  local lines
+  lines=$(tail -n 400 "$1" 2>/dev/null |
+    grep -E '"usageLimitNote"|\[Usage limit reached' 2>/dev/null) || return 0
+  [ -n "$lines" ] || return 0
+  printf '%s\n' "$lines" | jq -R -r -s '
+    [ split("\n")[] | fromjson?
+      | select(type == "object" and .type == "user")
+      | { id: ((.uuid // .timestamp // "") | tostring),
+          kind: (if (.usageLimitNote | type) == "string" then .usageLimitNote
+                 elif .isMeta == true
+                      and ((try .message.content catch null)
+                           | type == "string" and startswith("[Usage limit reached"))
+                 then "wrap_up"
+                 else empty end) } ]
+    | last
+    | select(. != null and (.kind == "wrap_up" or .kind == "near_limit") and .id != "")
+    | "\(.kind) \(.id)"
+  ' 2>/dev/null
+}
+
+# Print the first other account that has a token and is not limited.
+# CLAUDE_CTX_ACCOUNTS comes from the launch; without it, assume both accounts.
+other_account() {
+  local name now
+  now=$(date +%s)
+  for name in ${CLAUDE_CTX_ACCOUNTS:-team ultra}; do
+    [ "$name" = "$CLAUDE_ACCOUNT" ] && continue
+    limited_until "$name"
+    case "$limit_end" in
+      ''|*[!0-9]*) limit_end=0 ;;
+    esac
+    if [ "$limit_end" -le "$now" ]; then
+      printf '%s' "$name"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# These subcommands are Claude Code callbacks, not Claude launches.
 # Handle them before everything else, and never exec claude for them.
 case "${1:-}" in
   __limit)
     payload=$(cat 2>/dev/null) || payload=""
     [ -n "${CLAUDE_ACCOUNT:-}" ] || exit 0
+    mark_limited
+    end_claude "$payload"
+    exit 0
+    ;;
+  __stop)
+    # A turn ended normally. At a usage limit Claude Code can let the turn
+    # finish on a grace allowance: it adds a wrap-up note, the model stops its
+    # work, and StopFailure never fires. Treat that note as the limit.
+    payload=$(cat 2>/dev/null) || payload=""
+    [ -n "${CLAUDE_ACCOUNT:-}" ] || exit 0
+    [ -n "$payload" ] || exit 0
+    command -v jq >/dev/null 2>&1 || exit 0
+    transcript=$(printf '%s' "$payload" | jq -r '.transcript_path // empty' 2>/dev/null) || transcript=""
+    [ -r "$transcript" ] || exit 0
+    note=$(limit_note "$transcript") || note=""
+    [ -n "$note" ] || exit 0
+    kind="${note%% *}"
+    note_id="${note#* }"
+    # Decide one time for each note. Without a release note, it stays the last
+    # note of the session after a resume on the other account.
+    seen_file="$state_dir/notes.seen"
+    grep -qxF -- "$note_id" "$seen_file" 2>/dev/null && exit 0
     mkdir -p "$state_dir" 2>/dev/null || true
     chmod 700 "$state_dir" 2>/dev/null || true
-    rotate_log
-    now=$(date +%s)
-    end=0
-    limit_src="default 30m"
-    rate_file="$state_dir/$CLAUDE_ACCOUNT.rate.json"
-    if [ -r "$rate_file" ] && command -v jq >/dev/null 2>&1; then
-      end=$(jq -r --argjson now "$now" '
-        # The window at 100% sets the reset; if none is, the earliest reset.
-        [.five_hour, .seven_day]
-        | map(select(type == "object" and (.resets_at | type) == "number" and .resets_at > $now))
-        | (map(select((.used_percentage // 0) >= 100)) | map(.resets_at) | max) // (map(.resets_at) | min) // 0
-      ' "$rate_file" 2>/dev/null)
-      case "$end" in
-        ''|*[!0-9]*) end=0 ;;
-      esac
-      [ "$end" -gt "$now" ] && limit_src="rate.json"
+    printf '%s\n' "$note_id" >> "$seen_file" 2>/dev/null || exit 0
+    log_line "usage-limit note kind=$kind"
+    mark_limited
+    # A restart on an account that is also limited only ends the session.
+    if other_account >/dev/null; then
+      end_claude "$payload"
+    else
+      log_line "no kill: no other account is available"
     fi
-    if [ "$end" -le "$now" ]; then
-      end=$((now + 1800))
-      limit_src="default 30m"
-    fi
-    printf '%s\n' "$end" > "$state_dir/$CLAUDE_ACCOUNT.limited" 2>/dev/null || true
-    log_line "limit account=$CLAUDE_ACCOUNT until=$(utc_time "$end") source=$limit_src"
-
-    t3=0
-    wrap=0
-    [ -n "${T3CODE_THREAD_ID:-}" ] && t3=1
-    [ -n "${CLAUDE_CTX_WRAPPER_PID:-}" ] && wrap=1
-    if [ "$t3" = 0 ] && [ "$wrap" = 0 ]; then
-      log_line "no kill: not t3/terminal"
-      exit 0
-    fi
-    pid="${CLAUDE_CTX_PID:-}"
-    if [ -z "$pid" ] || ! pid_is_ancestor "$pid"; then
-      log_line "no kill: CLAUDE_CTX_PID not an ancestor"
-      exit 0
-    fi
-    if [ "$wrap" = 1 ]; then
-      session=""
-      if [ -n "$payload" ] && command -v jq >/dev/null 2>&1; then
-        session=$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null) || session=""
-      fi
-      if [ -z "$session" ]; then
-        log_line "no kill: no session_id"
-        exit 0
-      fi
-      if printf '%s\n' "$session" > "$state_dir/relaunch.$CLAUDE_CTX_WRAPPER_PID" 2>/dev/null; then
-        log_line "relaunch session=$session"
-      else
-        log_line "no kill: relaunch file write failed"
-        exit 0
-      fi
-    fi
-    log_line "kill pid=$pid"
-    ( sleep 1; kill -TERM "$pid" ) >/dev/null 2>&1 &
-    disown 2>/dev/null || true
     exit 0
     ;;
   __statusline)
@@ -230,44 +352,6 @@ read_token() { # account name -> token on stdout, environment first
     return 0
   fi
   secret_from_file "$var"
-}
-
-# Sets limit_end and limit_source from the limited file and the rate file.
-limited_until() { # account name
-  local name="$1" file value from=""
-  limit_end=0
-  limit_source=""
-  file="$state_dir/$name.limited"
-  if [ -r "$file" ]; then
-    value=$(cat "$file" 2>/dev/null) || value=""
-    case "$value" in
-      ''|*[!0-9]*) ;;
-      *)
-        limit_end="$value"
-        from="limited-file"
-        ;;
-    esac
-  fi
-  file="$state_dir/$name.rate.json"
-  if [ -r "$file" ] && command -v jq >/dev/null 2>&1; then
-    value=$(jq -r '
-      [.five_hour, .seven_day]
-      | map(select(type == "object"))
-      | map(select((.used_percentage // 0) >= 100))
-      | map(.resets_at | select(type == "number"))
-      | max // 0
-    ' "$file" 2>/dev/null) || value=""
-    case "$value" in
-      ''|*[!0-9]*) ;;
-      *)
-        if [ "$value" -gt "$limit_end" ] 2>/dev/null; then
-          limit_end="$value"
-          from="rate.json"
-        fi
-        ;;
-    esac
-  fi
-  limit_source="$from"
 }
 
 # Log each account's state. With log_only=0 also pick the first healthy
@@ -430,6 +514,11 @@ tok_team=$(read_token team)
 tok_ultra=$(read_token ultra)
 # Do not leak the raw subscription tokens to claude or its tool shells.
 unset CLAUDE_TOKEN_ULTRA CLAUDE_TOKEN_TEAM
+# The callbacks need the names of the accounts that have a token, not the tokens.
+CLAUDE_CTX_ACCOUNTS=""
+[ -n "$tok_team" ] && CLAUDE_CTX_ACCOUNTS="team"
+[ -n "$tok_ultra" ] && CLAUDE_CTX_ACCOUNTS="${CLAUDE_CTX_ACCOUNTS:+$CLAUDE_CTX_ACCOUNTS }ultra"
+export CLAUDE_CTX_ACCOUNTS
 
 wrap=0
 if [ "$caller_token" = 0 ]; then
@@ -464,6 +553,7 @@ if [ "$wrap" = 1 ]; then
   # A Ctrl-C must reach claude, not kill the wrapper. TERM/HUP keep the
   # default action and end the wrapper with the child.
   trap ':' INT
+  resume_prompt="This session now runs on a different subscription account, so the earlier usage limit does not apply. Continue the task you were working on when the limit was reached; do not repeat work that is already complete. Subagents from before this restart no longer run, and background tasks may have stopped; check them and start again what the task still needs."
   relaunches=0
   while :; do
     bash -c 'export CLAUDE_CTX_PID=$$; exec "$0" "$@"' claude "${args[@]}"
@@ -475,9 +565,17 @@ if [ "$wrap" = 1 ]; then
       break
     fi
     relaunches=$((relaunches + 1))
+    prev_account="${CLAUDE_ACCOUNT:-}"
     unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_ACCOUNT
     choose_account
-    args=("${base_args[@]}" --resume "$session" continue)
+    # A session that got the wrap-up note stopped its work and said so, and
+    # "continue" does not undo that. Say that the limit is gone, but only when
+    # the account changed.
+    prompt="continue"
+    if [ -n "${CLAUDE_ACCOUNT:-}" ] && [ "$CLAUDE_ACCOUNT" != "$prev_account" ]; then
+      prompt="$resume_prompt"
+    fi
+    args=("${base_args[@]}" --resume "$session" "$prompt")
     log_line "relaunch #$relaunches --resume $session on ${CLAUDE_ACCOUNT:-stored login}"
   done
   exit "$status"

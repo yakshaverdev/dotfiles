@@ -27,8 +27,9 @@ This page explains how coding agents run on these machines. It covers terminal C
 | Caller auth | If `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_BASE_URL` is set, the caller manages auth. `claude-ctx` does not fail over, and it removes any subscription token and account from the environment. It also keeps `ANTHROPIC_API_KEY` in this case. Otherwise it unsets that key, so the signed-in subscription takes precedence. |
 | Context | It sources `~/.config/zsh/contexts.bash`. Claude and the MCP servers it starts inherit the client context of the working directory. |
 | npx guard | If the first PATH entry is an `_npx/.../node_modules/.bin` folder with a half-installed `@anthropic-ai/claude-code` package, `claude-ctx` exits 1 and prints the folder to remove. |
-| Failover in a terminal | With no caller token, a TTY and no T3 thread, it runs a wrapper. On a rate limit it restarts Claude with `--resume <session> continue`, up to 3 times. |
-| State | `~/.local/state/claude-accounts` (or `$XDG_STATE_HOME/claude-accounts`). It holds the limit files, rate files and `failover.log`. |
+| Limit signals | Two hooks report a limit. `StopFailure` runs `claude-ctx __limit` when a request fails on a rate limit. `Stop` runs `claude-ctx __stop`, because at a usage limit Claude Code can let the turn end normally on a grace allowance. Claude Code then adds a note with the field `usageLimitNote` (`wrap_up` or `near_limit`) to the transcript, and a `release` note when the limit is gone. `__stop` reads the last such note. If it is a limit, `__stop` marks the account as limited, and it ends Claude only when the other account is not limited. It handles each note one time. |
+| Failover in a terminal | With no caller token, a TTY and no T3 thread, it runs a wrapper. On a limit it restarts Claude with `--resume <session>` and a prompt, up to 3 times. The prompt says that the session runs on a different account and that Claude must continue the task. If the account did not change, the prompt is `continue`. |
+| State | `~/.local/state/claude-accounts` (or `$XDG_STATE_HOME/claude-accounts`). It holds the limit files, rate files, `notes.seen` (the notes that `__stop` handled) and `failover.log`. |
 | Permissions | The interactive shell wrapper in `agents.zsh` adds `--dangerously-skip-permissions`. It adds `--chrome` on macOS and `--continue` when `.claude/conversations` exists. `skipDangerousModePermissionPrompt` is true in `stow/common/claude/.claude/settings.json`. |
 
 ## Terminal Codex
@@ -59,7 +60,7 @@ This page explains how coding agents run on these machines. It covers terminal C
 | Topic | How it works |
 |---|---|
 | Providers | The tracked settings name three provider instances: `claudeAgent` runs `~/.local/bin/claude-ctx`; `opencode` runs the mise shim; `grok` runs a binary named `grok`. |
-| Claude in T3 | T3 starts Claude through `claude-ctx`. In T3, `claude-ctx` does not use the terminal wrapper. The `StopFailure` hook runs `claude-ctx __limit`; a rate limit ends the Claude process, and T3 reopens the thread on the other account. |
+| Claude in T3 | T3 starts Claude through `claude-ctx`. In T3, `claude-ctx` does not use the terminal wrapper. The `StopFailure` hook runs `claude-ctx __limit` and the `Stop` hook runs `claude-ctx __stop`; a limit ends the Claude process, and T3 reopens the thread on the other account. |
 | Worktree script | A project script named `Agents sync` runs `"$HOME/.local/bin/dots" agents sync --project-only` when T3 creates a worktree. T3 stores project scripts in its user data, not in `t3/`. |
 | Settings | `dots t3 pull`, `dots t3 push` and `dots t3 diff` move keybindings and base settings. Project overrides and source control hosts are not tracked. See [`docs/recovery.md`](recovery.md). |
 | Secrets | On Linux, `t3code.service` loads `~/.config/dot/secrets.env` and sets `BASH_ENV=~/.config/zsh/contexts.bash`. On macOS, T3 reads the login shell environment, so restart the app after a sync. |
