@@ -118,3 +118,5 @@ jobs:
           done
       - name: bash syntax
         run: bash -n bin/dots bin/dots-draft bin/dots-secret bin/dots-agents bin/claude-ctx bootstrap
+      - name: claude-ctx tests
+        run: /bin/bash scripts/test-claude-ctx.sh

@@ -355,8 +355,18 @@ dots secret set CLAUDE_TOKEN_ULTRA
 rate-limited; if both are limited, it uses the one that resets first. State is
 in `${XDG_STATE_HOME:-~/.local/state}/claude-accounts`. A caller-set
 `CLAUDE_CODE_OAUTH_TOKEN` always wins, and with no tokens Claude uses its
-normal login. Under T3 Code a rate limit ends the Claude process, so T3
-reopens the thread on the other account.
+normal login.
+
+When a request fails on a usage limit, the `StopFailure` hook
+(`claude-ctx __limit`) marks the account as limited until the reset time of
+the failed request, which Claude Code writes to the session transcript. If the
+transcript has no such time, it uses `rate.json` (written by the status line),
+then 30 minutes. The `Stop` hook (`claude-ctx __stop`) handles a usage-limit
+note at a normal turn end; `__stop` uses `rate.json`, then 30 minutes. Both keep
+a later reset that is already recorded. Under T3 Code
+the error stays on that turn and the Claude process ends. The next message
+starts Claude again with the normal account choice above, so it can be the
+same account when the other one has no token or is also limited.
 
 ### Client contexts
 

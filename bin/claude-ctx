@@ -93,15 +93,114 @@ limited_until() { # account name
   limit_source="$from"
 }
 
+# The window of a transcript that transcript_reset reads: the last 1 MiB
+# without a line that the byte limit cut, then the last 400 lines.
+transcript_window() { # path
+  local size
+  size=$(wc -c < "$1" 2>/dev/null | tr -d '[:space:]') || return 1
+  case "$size" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  if [ "$size" -gt 1048576 ]; then
+    # One byte more than the window: if it is a newline, the window starts on
+    # a whole line, and dropping the first line drops only that newline.
+    tail -c 1048577 "$1" | tail -n +2 | tail -n 400
+  else
+    tail -n 400 "$1"
+  fi
+}
+
+# Print the reset time (epoch seconds) of the request that failed on a rate
+# limit, from the error record that Claude Code wrote to the transcript.
+# Print nothing when the hook was not for a rate limit, or when no fresh,
+# valid record is found; the caller then uses its other sources.
+transcript_reset() { # hook payload
+  local payload="$1" path now out
+  [ -n "$payload" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  # The payload must be exactly one JSON object.
+  path=$(printf '%s' "$payload" | jq -s -r '
+    select(length == 1) | .[0]
+    | select(type == "object" and .error == "rate_limit" and (.transcript_path | type) == "string")
+    | .transcript_path
+  ' 2>/dev/null) || return 0
+  [ -n "$path" ] && [ -f "$path" ] && [ -r "$path" ] || return 0
+  now=$(date +%s)
+  out=$(transcript_window "$path" | jq -R -r -s --argjson now "$now" '
+    [ split("\n")[] | fromjson?
+      | select(type == "object" and .isApiErrorMessage == true) ]
+    | last
+    | select(type == "object" and .error == "rate_limit")
+    | (.timestamp
+       | if type == "string"
+         then (try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null)
+         else null end) as $ts
+    | select($ts != null and $ts >= $now - 600)
+    | ([ (try .quotaLimits.resetsAt catch null),
+         (try .apiErrorParams.rate_limit_info.resetsAt catch null) ]
+       | map(select(type == "number")) | first) as $r
+    | select($r != null and $r == ($r | floor) and $r > $now and $r <= $now + 691200)
+    | $r
+  ' 2>/dev/null) || return 0
+  case "$out" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  printf '%s' "$out"
+}
+
+# The per-account lock of the .limited file is a flock on <account>.lock,
+# held through file descriptor 9 of this process. The kernel releases it when
+# the descriptor closes or the process dies, so a lock is never left behind
+# and the file is never removed. limited_tmp is the temporary file of a write
+# in progress; the EXIT trap of a callback removes it.
+lock_held=0
+limited_tmp=""
+release_lock() {
+  [ -n "$limited_tmp" ] && rm -f "$limited_tmp" 2>/dev/null
+  limited_tmp=""
+  if [ "$lock_held" = 1 ]; then
+    exec 9>&-
+    lock_held=0
+  fi
+  return 0
+}
+
+# Take the lock of an account within about 2 seconds.
+take_lock() { # account
+  command -v perl >/dev/null 2>&1 || return 1
+  exec 9>>"$state_dir/$1.lock" 2>/dev/null || return 1
+  lock_held=1
+  if perl -MFcntl=:flock -e '
+      open(my $fd, ">&=", 9) or exit 2;
+      for (1 .. 20) {
+        exit 0 if flock($fd, LOCK_EX | LOCK_NB);
+        select(undef, undef, undef, 0.1);
+      }
+      exit 1' 2>/dev/null; then
+    return 0
+  fi
+  release_lock
+  return 1
+}
+
 # Record the current account as limited until its usage window resets.
-mark_limited() {
-  local now end=0 limit_src="default 30m" rate_file
+# The candidate is the reset of the failed request, when the caller has it.
+# A later reset that is already recorded is kept.
+mark_limited() { # [candidate epoch]
+  local now end=0 limit_src="default 30m" rate_file candidate="${1:-}" existing target
   mkdir -p "$state_dir" 2>/dev/null || true
   chmod 700 "$state_dir" 2>/dev/null || true
   rotate_log
   now=$(date +%s)
+  case "$candidate" in
+    ''|*[!0-9]*) candidate=0 ;;
+  esac
+  if [ "$candidate" -gt "$now" ]; then
+    end="$candidate"
+    limit_src="transcript"
+  fi
   rate_file="$state_dir/$CLAUDE_ACCOUNT.rate.json"
-  if [ -r "$rate_file" ] && command -v jq >/dev/null 2>&1; then
+  if [ "$end" -le "$now" ] && [ -r "$rate_file" ] && command -v jq >/dev/null 2>&1; then
     end=$(jq -r --argjson now "$now" '
       # The window at 100% sets the reset; if none is, the earliest reset.
       [.five_hour, .seven_day]
@@ -117,7 +216,36 @@ mark_limited() {
     end=$((now + 1800))
     limit_src="default 30m"
   fi
-  printf '%s\n' "$end" > "$state_dir/$CLAUDE_ACCOUNT.limited" 2>/dev/null || true
+  # Read, compare and replace under the lock. Without the lock, write
+  # nothing: an unlocked write could replace a later reset with this one.
+  if ! take_lock "$CLAUDE_ACCOUNT"; then
+    log_line "lock timeout account=$CLAUDE_ACCOUNT"
+    return 0
+  fi
+  target="$state_dir/$CLAUDE_ACCOUNT.limited"
+  existing=$(cat "$target" 2>/dev/null 9>&-) || existing=""
+  case "$existing" in
+    ''|*[!0-9]*) existing=0 ;;
+  esac
+  if [ "$existing" -gt "$now" ] && [ "$existing" -gt "$end" ]; then
+    end="$existing"
+    limit_src="limited-file"
+  fi
+  # Write a temporary file and rename it, so a kill leaves the old or the new
+  # value, never an empty file.
+  # mktemp and cat do not get the lock descriptor (9>&-). mv keeps it: if
+  # this process dies during the rename, the lock lasts until mv ends, so no
+  # other writer can publish before this late rename.
+  limited_tmp=$(mktemp "$state_dir/.$CLAUDE_ACCOUNT.limited.XXXXXX" 2>/dev/null 9>&-) || limited_tmp=""
+  if [ -z "$limited_tmp" ] ||
+    ! printf '%s\n' "$end" > "$limited_tmp" 2>/dev/null ||
+    ! mv -f "$limited_tmp" "$target" 2>/dev/null; then
+    release_lock
+    log_line "limit write failed account=$CLAUDE_ACCOUNT"
+    return 0
+  fi
+  limited_tmp=""
+  release_lock
   log_line "limit account=$CLAUDE_ACCOUNT until=$(utc_time "$end") source=$limit_src"
 }
 
@@ -152,7 +280,8 @@ end_claude() { # hook payload
     fi
   fi
   log_line "kill pid=$pid"
-  ( sleep 1; kill -TERM "$pid" ) >/dev/null 2>&1 &
+  # The background job must not keep the lock descriptor open.
+  ( exec 9>&-; sleep 1; kill -TERM "$pid" ) >/dev/null 2>&1 &
   disown 2>/dev/null || true
   return 0
 }
@@ -205,10 +334,17 @@ other_account() {
 # These subcommands are Claude Code callbacks, not Claude launches.
 # Handle them before everything else, and never exec claude for them.
 case "${1:-}" in
+  __limit|__stop)
+    # A hook stopped by a signal removes its temporary file and exits 0.
+    trap 'release_lock' EXIT
+    trap 'exit 0' HUP INT TERM
+    ;;
+esac
+case "${1:-}" in
   __limit)
     payload=$(cat 2>/dev/null) || payload=""
     [ -n "${CLAUDE_ACCOUNT:-}" ] || exit 0
-    mark_limited
+    mark_limited "$(transcript_reset "$payload")"
     end_claude "$payload"
     exit 0
     ;;

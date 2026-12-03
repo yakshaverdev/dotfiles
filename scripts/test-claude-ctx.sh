@@ -233,6 +233,506 @@ CLAUDE_CTX_ACCOUNTS=team run_stop
 grep -q 'no kill: no other account is available' "$LOG" || fail "__stop counted an account that has no token"
 unset CLAUDE_ACCOUNT
 
+# 8e. __limit takes the reset time of the failed request from the transcript.
+# Claude Code writes it as quotaLimits.resetsAt (and apiErrorParams) in the
+# error record of the request that the server rejected.
+iso() { # epoch -> ISO 8601 UTC
+  date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ
+}
+touch_stamp() { # epoch -> touch -t stamp, local time
+  date -d "@$1" +%Y%m%d%H%M.%S 2>/dev/null || date -r "$1" +%Y%m%d%H%M.%S
+}
+LT="$TMPROOT/limit-transcript.jsonl"
+export LT
+rec() { # timestamp-json quota-reset-json params-reset-json error -> one error record
+  printf '{"parentUuid":"p1","isSidechain":false,"type":"assistant","uuid":"r-%s","timestamp":%s,"message":{"id":"m1","model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","type":"message","content":[{"type":"text","text":"You hit your weekly limit"}]},"requestId":"req_1","apiError":"usage_limit_reached","apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":%s,"rateLimitType":"seven_day","overageStatus":"rejected","isUsingOverage":false}},"quotaLimits":{"status":"rejected","resetsAt":%s,"unifiedRateLimitFallbackAvailable":false,"rateLimitType":"seven_day","overageStatus":"rejected","isUsingOverage":false},"error":"%s","isApiErrorMessage":true,"apiErrorStatus":429,"apiErrorType":"rate_limit_error","sessionId":"abc","version":"2.1.325"}\n' \
+    "$RANDOM" "$1" "$3" "$2" "$4"
+}
+fresh_rec() { # quota-reset params-reset [error] -> a record from 5 seconds ago
+  rec "\"$(iso "$(( $(date +%s) - 5 ))")\"" "$1" "$2" "${3:-rate_limit}"
+}
+plain_rec() { printf '{"type":"user","uuid":"u-%s","message":{"role":"user","content":"hi"}}\n' "$RANDOM"; }
+limit_payload() { # transcript-path [error]
+  printf '{"hook_event_name":"StopFailure","session_id":"abc","transcript_path":"%s","error":"%s","error_details":"429","last_assistant_message":"You hit your weekly limit"}\n' \
+    "$1" "${2:-rate_limit}"
+}
+run_limit() { # [error] -> runs __limit on $LT; status in limit_status
+  limit_payload "$LT" "${1:-rate_limit}" | run_ctx __limit >/dev/null 2>&1
+  limit_status=$?
+}
+clean_team() {
+  rm -f "$STATE/team.limited" "$STATE/team.rate.json" "$LOG"
+  mkdir -p "$STATE"
+}
+expect_reset() { # label value
+  eq "$1" "$2" "$(cat "$STATE/team.limited" 2>/dev/null)"
+  eq "$1: exit status" "0" "$limit_status"
+}
+expect_default() { # label: now + 1800, the existing fallback
+  local v n
+  v=$(cat "$STATE/team.limited" 2>/dev/null)
+  n=$(date +%s)
+  case "$v" in
+    ''|*[!0-9]*) fail "$1: team.limited is '$v', expected about now + 1800" ;;
+  esac
+  if [ "$v" -lt "$((n + 1770))" ] || [ "$v" -gt "$((n + 1810))" ]; then
+    fail "$1: team.limited is $v, expected about $((n + 1800))"
+  fi
+  eq "$1: exit status" "0" "$limit_status"
+}
+reset
+export CLAUDE_ACCOUNT=team
+R=$(( $(date +%s) + 5 * 86400 ))
+R2=$(( $(date +%s) + 3 * 86400 ))
+
+# T1 (B1, B9): a fresh rate_limit record and no rate.json -> its reset.
+clean_team
+{ plain_rec; fresh_rec "$R" "$R"; } > "$LT"
+run_limit
+expect_reset "T1 transcript reset" "$R"
+grep -q "limit account=team until=$(iso "$R") source=transcript" "$LOG" ||
+  fail "T1: log has no source=transcript line"
+
+# T1b (B1): the transcript wins over a rate.json at 100%.
+clean_team
+printf '{"five_hour":{"used_percentage":100,"resets_at":%s}}\n' "$(( $(date +%s) + 300 ))" > "$STATE/team.rate.json"
+{ fresh_rec "$R" "$R"; } > "$LT"
+run_limit
+expect_reset "T1b transcript over rate.json" "$R"
+
+# T1c (B2): field order and validity.
+clean_team
+fresh_rec null "$R2" > "$LT"
+run_limit
+expect_reset "T1c only apiErrorParams" "$R2"
+clean_team
+fresh_rec "$R" "$R2" > "$LT"
+run_limit
+expect_reset "T1c quotaLimits first" "$R"
+clean_team
+fresh_rec "$(( $(date +%s) - 10 ))" "$R2" > "$LT"
+run_limit
+expect_default "T1c invalid first field, second not tried"
+
+# T2 (B2): invalid reset values fall back.
+for bad in '"1796583600"' 0 "$(( $(date +%s) - 10 ))" "$(( $(date +%s) + 691260 ))" 1.5 true; do
+  clean_team
+  fresh_rec "$bad" null > "$LT"
+  run_limit
+  expect_default "T2 reset $bad"
+done
+
+# T3 (B3): freshness of the record.
+clean_team
+rec "\"$(iso "$(( $(date +%s) - 601 ))")\"" "$R" "$R" rate_limit > "$LT"
+run_limit
+expect_default "T3 record older than 600 s"
+for ts in null '"not a time"' '17'; do
+  clean_team
+  rec "$ts" "$R" "$R" rate_limit > "$LT"
+  run_limit
+  expect_default "T3 timestamp $ts"
+done
+clean_team
+rec "\"$(iso "$(( $(date +%s) - 30 ))" | sed 's/Z$/.261Z/')\"" "$R" "$R" rate_limit > "$LT"
+run_limit
+expect_reset "T3 fractional timestamp" "$R"
+clean_team
+rec "\"$(iso "$(( $(date +%s) - 30 ))")\"" "$R" "$R" rate_limit > "$LT"
+run_limit
+expect_reset "T3 whole-second timestamp" "$R"
+
+# T4 (B4, s1-1): the payload and the last error record must both be rate_limit.
+clean_team
+fresh_rec "$R" "$R" > "$LT"
+run_limit billing_error
+expect_default "T4a payload billing_error with a fresh rate_limit record"
+clean_team
+printf '{"hook_event_name":"StopFailure","session_id":"abc","transcript_path":"%s"}\n' "$LT" |
+  run_ctx __limit >/dev/null 2>&1
+limit_status=$?
+expect_default "T4 payload without error"
+clean_team
+printf '{"hook_event_name":"StopFailure","error":"rate_limit"}\n' | run_ctx __limit >/dev/null 2>&1
+limit_status=$?
+expect_default "T4 no transcript_path"
+clean_team
+limit_payload "$TMPROOT/missing.jsonl" | run_ctx __limit >/dev/null 2>&1
+limit_status=$?
+expect_default "T4 missing transcript"
+clean_team
+mkdir -p "$TMPROOT/dir.jsonl"
+limit_payload "$TMPROOT/dir.jsonl" | run_ctx __limit >/dev/null 2>&1
+limit_status=$?
+expect_default "T4 transcript is a directory"
+clean_team
+printf 'not json {\n' | run_ctx __limit >/dev/null 2>&1
+limit_status=$?
+expect_default "T4 payload not JSON"
+clean_team
+{ fresh_rec "$R" "$R"; fresh_rec null null billing_error; } > "$LT"
+run_limit
+expect_default "T4 last error record is billing_error"
+clean_team
+{ fresh_rec "$R" "$R"; plain_rec; } > "$LT"
+run_limit
+expect_reset "T4 a later plain record does not hide the error record" "$R"
+
+# T4c (B4): no jq on PATH, and a transcript that cannot be read.
+NOJQ="$TMPROOT/nojq"
+mkdir -p "$NOJQ"
+for d in /usr/bin /bin; do
+  for f in "$d"/*; do
+    n="${f##*/}"
+    [ "$n" = jq ] && continue
+    [ -e "$NOJQ/$n" ] || ln -s "$f" "$NOJQ/$n" 2>/dev/null
+  done
+done
+clean_team
+fresh_rec "$R" "$R" > "$LT"
+limit_payload "$LT" > "$TMPROOT/payload.json"
+PATH="$NOJQ" /bin/bash "$CTX" __limit < "$TMPROOT/payload.json" >/dev/null 2>&1
+limit_status=$?
+PATH="$NOJQ" /bin/bash -c "command -v jq" >/dev/null 2>&1 && fail "T4c: jq is still on the test PATH"
+expect_default "T4c no jq"
+clean_team
+fresh_rec "$R" "$R" > "$LT"
+chmod 000 "$LT"
+if [ -r "$LT" ]; then
+  printf 'skip: T4c unreadable transcript (this user can read mode 000 files)\n'
+else
+  run_limit
+  expect_default "T4c unreadable transcript"
+fi
+chmod 644 "$LT"
+
+# T4d (B1): the payload must be exactly one JSON object.
+clean_team
+fresh_rec "$R" "$R" > "$LT"
+{ limit_payload "$LT"; printf 'null\n'; } | run_ctx __limit >/dev/null 2>&1
+limit_status=$?
+expect_default "T4d payload object followed by null"
+clean_team
+{ printf '{}\n'; limit_payload "$LT"; } | run_ctx __limit >/dev/null 2>&1
+limit_status=$?
+expect_default "T4d payload {} followed by an object"
+
+# T4b (B4): jq fails on the transcript but works for rate.json.
+JQFAIL="$TMPROOT/jqfail"
+mkdir -p "$JQFAIL"
+{
+  printf '#!/usr/bin/env bash\n'
+  printf 'real=%q\n' "$FAKEBIN/jq"
+  cat <<'JQ'
+in=$(mktemp)
+if [ -t 0 ]; then : > "$in"; else cat > "$in"; fi
+hit=0
+grep -q isApiErrorMessage "$in" 2>/dev/null && hit=1
+for a in "$@"; do
+  [ -f "$a" ] && grep -q isApiErrorMessage "$a" 2>/dev/null && hit=1
+done
+if [ "$hit" = 1 ]; then
+  rm -f "$in"
+  printf '1796583600\n'
+  exit 1
+fi
+"$real" "$@" < "$in"
+s=$?
+rm -f "$in"
+exit "$s"
+JQ
+} > "$JQFAIL/jq"
+chmod +x "$JQFAIL/jq"
+clean_team
+RATE_RESET=$(( $(date +%s) + 7200 ))
+printf '{"five_hour":{"used_percentage":100,"resets_at":%s}}\n' "$RATE_RESET" > "$STATE/team.rate.json"
+fresh_rec "$R" "$R" > "$LT"
+limit_payload "$LT" | PATH="$JQFAIL:$PATH" run_ctx __limit >/dev/null 2>&1
+limit_status=$?
+expect_reset "T4b jq fails on the transcript -> rate.json" "$RATE_RESET"
+
+# T5 (B5): the inspected window.
+clean_team
+{ fresh_rec "$R" "$R"; i=0; while [ "$i" -lt 400 ]; do plain_rec; i=$((i + 1)); done; } > "$LT"
+run_limit
+expect_default "T5 record 401 lines from the end"
+clean_team
+{ fresh_rec "$R" "$R"; i=0; while [ "$i" -lt 399 ]; do plain_rec; i=$((i + 1)); done; } > "$LT"
+run_limit
+expect_reset "T5 record 400 lines from the end" "$R"
+BIG=$(head -c 1100000 /dev/zero | tr '\0' 'a')
+clean_team
+{ printf '{"type":"user","pad":"%s"}\n' "$BIG"; fresh_rec "$R" "$R"; } > "$LT"
+run_limit
+expect_reset "T5 record after a line larger than 1 MiB" "$R"
+clean_team
+{ printf '{"pad":"%s",' "$BIG"; fresh_rec "$R" "$R" | sed 's/^{//'; } > "$LT"
+[ "$(wc -l < "$LT" | tr -d ' ')" = 1 ] && [ "$(wc -c < "$LT" | tr -d ' ')" -gt 1048576 ] ||
+  fail "T5: the fixture is not one line larger than 1 MiB"
+jq -e '.quotaLimits.resetsAt' "$LT" >/dev/null 2>&1 || fail "T5: the large fixture is not a valid record"
+run_limit
+expect_default "T5 record inside a last line larger than 1 MiB"
+clean_team
+{ printf 'garbage line\n{"broken":\n'; fresh_rec "$R" "$R"; printf '\x00\x01 not json\n'; } > "$LT"
+run_limit
+expect_reset "T5 garbage lines around the record" "$R"
+unset BIG
+
+# T6 (B6, B9, B11): a later recorded reset is kept.
+clean_team
+fresh_rec "$R" "$R" > "$LT"
+run_limit
+rm -f "$LOG"
+printf '{"hook_event_name":"StopFailure","error":"rate_limit"}\n' | run_ctx __limit >/dev/null 2>&1
+limit_status=$?
+expect_reset "T6 fallback __limit keeps the weekly reset" "$R"
+grep -q "limit account=team until=$(iso "$R") source=limited-file" "$LOG" ||
+  fail "T6: log has no source=limited-file line"
+note wrap_up "t6-$RANDOM" > "$TRANSCRIPT"
+run_stop >/dev/null 2>&1
+limit_status=$?
+expect_reset "T6 __stop keeps the weekly reset" "$R"
+clean_team
+printf '%s\n' "$(( $(date +%s) - 60 ))" > "$STATE/team.limited"
+printf '{"hook_event_name":"StopFailure","error":"rate_limit"}\n' | run_ctx __limit >/dev/null 2>&1
+limit_status=$?
+expect_default "T6 an expired value is replaced"
+clean_team
+printf '%s\n' "$R2" > "$STATE/team.limited"
+fresh_rec "$R" "$R" > "$LT"
+run_limit
+expect_reset "T6 a later candidate replaces an earlier value" "$R"
+
+# T6b (B8): the per-account lock is a flock on <account>.lock.
+hold_lock() { # seconds -> a background process that holds the lock; pid in holder
+  perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or exit 2; flock($f, LOCK_EX) or exit 3; open(my $r, ">", $ARGV[2]); close $r; sleep $ARGV[1]' \
+    "$STATE/team.lock" "$1" "$TMPROOT/holding" &
+  holder=$!
+  TEST_PIDS="$TEST_PIDS $holder"
+  wait_file "$TMPROOT/holding" 5 || fail "the test could not take the lock"
+  rm -f "$TMPROOT/holding"
+}
+lock_free() { # -> true when nobody holds the lock
+  perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or exit 2; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' "$STATE/team.lock"
+}
+lock_free_soon() { # -> true when the lock is free within 1 s (the mv test
+  # wrapper can leave its sleep child running for up to 0.1 s)
+  local n=0
+  while [ "$n" -lt 10 ]; do
+    lock_free && return 0
+    sleep 0.1
+    n=$((n + 1))
+  done
+  return 1
+}
+wait_file() { # path seconds
+  local n=0
+  while [ ! -e "$1" ] && [ "$n" -lt $(( $2 * 10 )) ]; do sleep 0.1; n=$((n + 1)); done
+  [ -e "$1" ]
+}
+clean_team
+printf '%s\n' "$R2" > "$STATE/team.limited"
+fresh_rec "$R" "$R" > "$LT"
+hold_lock 30
+t0=$(date +%s)
+run_limit
+t1=$(date +%s)
+expect_reset "T6b held lock: value unchanged" "$R2"
+[ "$((t1 - t0))" -ge 1 ] || fail "T6b: __limit did not wait for the lock"
+[ "$((t1 - t0))" -le 5 ] || fail "T6b: __limit waited $((t1 - t0)) s for the lock"
+grep -q 'lock timeout account=team' "$LOG" || fail "T6b: log has no lock timeout line"
+if grep -q 'limit account=team' "$LOG"; then
+  fail "T6b: a limit line was logged after a lock timeout"
+fi
+kill -KILL "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+run_limit
+expect_reset "T6b the lock of a killed holder is free" "$R"
+lock_free || fail "T6b: the lock is held after a normal run"
+
+# T6d (B8): without perl the lock cannot be taken: nothing is written, and
+# the end_claude decision still runs.
+NOPERL="$TMPROOT/noperl"
+mkdir -p "$NOPERL"
+for d in /usr/bin /bin; do
+  for f in "$d"/*; do
+    n="${f##*/}"
+    case "$n" in
+      perl|perl[0-9]*) continue ;;
+    esac
+    [ -e "$NOPERL/$n" ] || ln -s "$f" "$NOPERL/$n" 2>/dev/null
+  done
+done
+PATH="$FAKEBIN:$NOPERL" /bin/bash -c "command -v perl" >/dev/null 2>&1 && fail "T6d: perl is still on the test PATH"
+clean_team
+printf '%s\n' "$R2" > "$STATE/team.limited"
+fresh_rec "$R" "$R" > "$LT"
+limit_payload "$LT" > "$TMPROOT/payload.json"
+PATH="$FAKEBIN:$NOPERL" /bin/bash "$CTX" __limit < "$TMPROOT/payload.json" >/dev/null 2>&1
+limit_status=$?
+expect_reset "T6d no perl: value unchanged" "$R2"
+grep -q 'lock timeout account=team' "$LOG" || fail "T6d: log has no lock timeout line"
+if grep -q 'limit account=team' "$LOG"; then
+  fail "T6d: a limit line was logged without the lock"
+fi
+grep -q 'no kill: not t3/terminal' "$LOG" || fail "T6d: the end_claude decision did not run"
+
+# A mv first on PATH that pauses or fails the publication of a .limited file.
+REAL_MV=$(command -v mv)
+MVDIR="$TMPROOT/mvwrap"
+mkdir -p "$MVDIR"
+export MV_GO="$TMPROOT/mv.go" MV_PID="$TMPROOT/mv.pid" MV_MODE=""
+{
+  printf '#!/usr/bin/env bash\n'
+  printf 'real=%q\n' "$REAL_MV"
+  cat <<'MV'
+last=""
+for a in "$@"; do last="$a"; done
+case "$last" in
+  *.limited)
+    case "${MV_MODE:-}" in
+      fail) exit 1 ;;
+      pause)
+        printf '%s\n' "$$" > "$MV_PID"
+        n=0
+        while [ ! -e "$MV_GO" ] && [ "$n" -lt 150 ]; do sleep 0.1; n=$((n + 1)); done
+        ;;
+    esac
+    ;;
+esac
+exec "$real" "$@"
+MV
+} > "$MVDIR/mv"
+chmod +x "$MVDIR/mv"
+only_state_files() { # label: no temp files or lock left in the state dir
+  local f extra=""
+  for f in "$STATE"/* "$STATE"/.[!.]*; do
+    [ -e "$f" ] || continue
+    case "${f##*/}" in
+      failover.log|team.limited|team.rate.json|team.lock|notes.seen) ;;
+      *) extra="$extra ${f##*/}" ;;
+    esac
+  done
+  [ -z "$extra" ] || fail "$1: left in the state dir:$extra"
+}
+
+# T6c (B6, B8): a fallback writer that times out does not undo a weekly writer.
+clean_team
+rm -f "$MV_GO" "$MV_PID"
+fresh_rec "$R" "$R" > "$LT"
+limit_payload "$LT" | MV_MODE=pause PATH="$MVDIR:$PATH" run_ctx __limit >/dev/null 2>&1 &
+weekly=$!
+TEST_PIDS="$TEST_PIDS $weekly"
+wait_file "$MV_PID" 5 || fail "T6c: the weekly writer did not reach publication"
+printf '{"hook_event_name":"StopFailure","error":"rate_limit"}\n' | run_ctx __limit >/dev/null 2>&1
+limit_status=$?
+eq "T6c: fallback exit status" "0" "$limit_status"
+[ ! -e "$STATE/team.limited" ] || fail "T6c: the fallback writer published under a held lock"
+lock_free && fail "T6c: the weekly writer lost its lock"
+: > "$MV_GO"
+wait "$weekly" 2>/dev/null
+limit_status=$?
+expect_reset "T6c weekly value remains" "$R"
+only_state_files "T6c"
+lock_free || fail "T6c: the lock is held after both writers ended"
+
+# T7 (B7): a kill before publication leaves the old value whole.
+clean_team
+rm -f "$MV_GO" "$MV_PID"
+printf '%s\n' "$R2" > "$STATE/team.limited"
+fresh_rec "$R" "$R" > "$LT"
+limit_payload "$LT" | MV_MODE=pause PATH="$MVDIR:$PATH" run_ctx __limit >/dev/null 2>&1 &
+hook=$!
+TEST_PIDS="$TEST_PIDS $hook"
+wait_file "$MV_PID" 5 || fail "T7: the hook did not reach publication"
+eq "T7 readers see the old value during the write" "$R2" "$(cat "$STATE/team.limited")"
+kill -TERM "$hook" "$(cat "$MV_PID")" 2>/dev/null
+for p in $(pgrep -P "$hook" 2>/dev/null); do kill -TERM "$p" 2>/dev/null; done
+wait "$hook" 2>/dev/null
+eq "T7 old value after the kill" "$R2" "$(cat "$STATE/team.limited")"
+run_limit
+expect_reset "T7 a new run publishes" "$R"
+[ "$(wc -l < "$STATE/team.limited" | tr -d ' ')" = 1 ] || fail "T7: team.limited is not one line"
+
+# T7c (B10, B8): TERM or HUP during the write: exit 0, old value whole,
+# temporary file removed, lock free. The hook is a direct child here.
+for sig in TERM HUP; do
+  clean_team
+  rm -f "$MV_GO" "$MV_PID"
+  printf '%s\n' "$R2" > "$STATE/team.limited"
+  fresh_rec "$R" "$R" > "$LT"
+  limit_payload "$LT" > "$TMPROOT/payload.json"
+  MV_MODE=pause PATH="$MVDIR:$PATH" bash "$CTX" __limit < "$TMPROOT/payload.json" >/dev/null 2>&1 &
+  hook=$!
+  TEST_PIDS="$TEST_PIDS $hook"
+  wait_file "$MV_PID" 5 || fail "T7c $sig: the hook did not reach publication"
+  kill -"$sig" "$hook" 2>/dev/null
+  kill -"$sig" "$(cat "$MV_PID")" 2>/dev/null
+  wait "$hook" 2>/dev/null
+  limit_status=$?
+  expect_reset "T7c $sig keeps the old value" "$R2"
+  only_state_files "T7c $sig"
+  lock_free_soon || fail "T7c $sig: the lock is held after the hook ended"
+done
+
+# T7d (B8): SIGKILL to the hook alone while its mv is paused. That mv still
+# holds the lock, so no other writer gets in before it ends.
+clean_team
+rm -f "$MV_GO" "$MV_PID"
+printf '%s\n' "$R2" > "$STATE/team.limited"
+fresh_rec "$R" "$R" > "$LT"
+limit_payload "$LT" > "$TMPROOT/payload.json"
+MV_MODE=pause PATH="$MVDIR:$PATH" bash "$CTX" __limit < "$TMPROOT/payload.json" >/dev/null 2>&1 &
+hook=$!
+TEST_PIDS="$TEST_PIDS $hook"
+wait_file "$MV_PID" 5 || fail "T7d: the hook did not reach publication"
+mvpid=$(cat "$MV_PID")
+kill -KILL "$hook" 2>/dev/null
+wait "$hook" 2>/dev/null
+alive "$mvpid" || fail "T7d: the paused mv did not survive the hook"
+R3=$(( $(date +%s) + 6 * 86400 ))
+fresh_rec "$R3" "$R3" > "$LT"
+run_limit
+expect_reset "T7d no write while the killed hook's mv holds the lock" "$R2"
+grep -q 'lock timeout account=team' "$LOG" || fail "T7d: log has no lock timeout line"
+: > "$MV_GO"
+n=0
+while alive "$mvpid" && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+eq "T7d the paused mv publishes when it ends" "$R" "$(cat "$STATE/team.limited")"
+fresh_rec "$R3" "$R3" > "$LT"
+run_limit
+expect_reset "T7d a later candidate publishes after that mv" "$R3"
+lock_free_soon || fail "T7d: the lock is held after every writer ended"
+
+# T7b (B7, B8): a failed publication keeps the old value and cleans up.
+clean_team
+printf '%s\n' "$R2" > "$STATE/team.limited"
+fresh_rec "$R" "$R" > "$LT"
+limit_payload "$LT" | MV_MODE=fail PATH="$MVDIR:$PATH" run_ctx __limit >/dev/null 2>&1
+limit_status=$?
+expect_reset "T7b failed mv keeps the old value" "$R2"
+only_state_files "T7b"
+lock_free || fail "T7b: the lock is held after a failed publication"
+unset MV_GO MV_PID MV_MODE
+unset CLAUDE_ACCOUNT
+
+# T9 (B12): the docs describe what T3 does after a limit.
+for doc in README.md docs/agent-workflow.md; do
+  if grep -qi 'reopens the thread' "$ROOT/$doc"; then
+    fail "T9: $doc still says T3 reopens the thread"
+  fi
+  grep -qi 'next message' "$ROOT/$doc" || fail "T9: $doc does not name the next message"
+  grep -qi 'same account' "$ROOT/$doc" || fail "T9: $doc does not say it can be the same account"
+  grep -qi 'transcript' "$ROOT/$doc" || fail "T9: $doc does not name the transcript as a reset source"
+  # shellcheck disable=SC2016  # literal backticks of the Markdown text
+  tr '\n' ' ' < "$ROOT/$doc" | grep -q '`__stop` uses `rate.json`, then 30 minutes' ||
+    fail "T9: $doc does not give the __stop source order"
+done
+
+# T9b (B13): CI runs these tests on macOS too.
+awk '/^  stow-macos:/{m=1} m' "$ROOT/.github/workflows/ci.yml" | grep -q 'test-claude-ctx.sh' ||
+  fail "T9b: the stow-macos job does not run test-claude-ctx.sh"
+
 # 9. __statusline stores rate_limits and prints one line.
 reset
 export CLAUDE_ACCOUNT=ultra
@@ -275,6 +775,29 @@ PROC
   wait "$pid" 2>/dev/null || true
   [ -r "$STATE/team.limited" ] || fail "__limit wrote no team.limited"
   grep -q 'kill pid=' "$LOG" || fail "log has no kill decision"
+
+  # 11b. (T8, B10) T3 exec mode with a real transcript payload: the reset of
+  # the failed request is stored, and claude still ends.
+  reset
+  write_secrets
+  R=$(( $(date +%s) + 5 * 86400 ))
+  fresh_rec "$R" "$R" > "$LT"
+  export LT
+  PROCDIR="$TMPROOT/proc-t3-transcript"
+  mkdir -p "$PROCDIR"
+  cat > "$PROCDIR/claude" <<'PROC'
+#!/usr/bin/env bash
+printf '{"hook_event_name":"StopFailure","session_id":"abc","transcript_path":"%s","error":"rate_limit"}\n' "$LT" |
+  "$CTX" __limit
+exec sleep 30
+PROC
+  chmod +x "$PROCDIR/claude"
+  T3CODE_THREAD_ID=test PATH="$PROCDIR:$PATH" bash "$CTX" </dev/null >/dev/null 2>&1 &
+  pid=$!
+  TEST_PIDS="$TEST_PIDS $pid"
+  wait_gone "$pid" 4 || fail "11b: __limit did not end claude under T3 Code"
+  wait "$pid" 2>/dev/null || true
+  eq "11b: stored reset" "$R" "$(cat "$STATE/team.limited" 2>/dev/null)"
 
   # 12. Exec mode outside T3 and without a wrapper: nothing is killed.
   reset
@@ -378,6 +901,42 @@ PROC
     "$(printf '%s\n' --resume abc continue)" \
     "$(cat "$ARGS_OUT" 2>/dev/null)"
   unset COUNTER ACCOUNT_OUT ARGS_OUT
+
+  # 13d. (T8, B10) Wrapper mode with a real transcript payload: the reset is
+  # stored before the relaunch, and the wrapper resumes the same session.
+  reset
+  write_secrets
+  R=$(( $(date +%s) + 5 * 86400 ))
+  fresh_rec "$R" "$R" > "$LT"
+  export LT COUNTER="$TMPROOT/counter-t" ACCOUNT_OUT="$TMPROOT/account-t" ARGS_OUT="$TMPROOT/args-t"
+  export LIMITED_OUT="$TMPROOT/limited-t"
+  PROCDIR="$TMPROOT/proc-wrap-transcript"
+  mkdir -p "$PROCDIR"
+  cat > "$PROCDIR/claude" <<'PROC'
+#!/usr/bin/env bash
+n=0
+[ -f "$COUNTER" ] && n=$(cat "$COUNTER")
+n=$((n + 1))
+printf '%s' "$n" > "$COUNTER"
+if [ "$n" -eq 1 ]; then
+  printf '{"hook_event_name":"StopFailure","session_id":"abc","transcript_path":"%s","error":"rate_limit"}\n' "$LT" |
+    "$CTX" __limit
+  exec sleep 30
+fi
+cat "$HOME/.local/state/claude-accounts/team.limited" > "$LIMITED_OUT" 2>/dev/null
+printf '%s\n' "${CLAUDE_ACCOUNT:-}" > "$ACCOUNT_OUT"
+printf '%s\n' "$@" > "$ARGS_OUT"
+exit 0
+PROC
+  chmod +x "$PROCDIR/claude"
+  PATH="$PROCDIR:$PATH" CLAUDE_CTX_FORCE_WRAP=1 timeout 20 \
+    bash "$CTX" --model x </dev/null >/dev/null 2>&1
+  eq "13d: stored reset before the relaunch" "$R" "$(cat "$LIMITED_OUT" 2>/dev/null)"
+  eq "13d: relaunch account" "ultra" "$(cat "$ACCOUNT_OUT" 2>/dev/null)"
+  eq "13d: relaunch args" \
+    "$(printf '%s\n' --model x --resume abc)" \
+    "$(sed -n 1,4p "$ARGS_OUT" 2>/dev/null)"
+  unset COUNTER ACCOUNT_OUT ARGS_OUT LIMITED_OUT
 
   # 14. A caller token never wraps or relaunches.
   reset
